@@ -72,6 +72,7 @@ límite mientras el conjunto avanza en paralelo.
 | 1 IP directa (lento, educado) | `python3 planvive.py` | ~3-4 h |
 | Pool de proxies (datacenter/residencial) | `--proxy-file proxies.txt --workers 12` | ~10-20 min |
 | Gateway residencial rotativo | `--proxy http://user:pass@gw:port --rotating-gateway --workers 25` | pocos min |
+| N máquinas sin proxy (CI) | `--shard K/N --no-csv` en cada una, luego `--rebuild-csv --verify` | ~15 min con N=16 |
 
 - **Pool** (`--proxy` repetible o `--proxy-file`): round-robin entre proxies;
   ante 429 el proxy entra en *cooldown* y la petición se reintenta por otro.
@@ -256,7 +257,11 @@ UTC, o disparo manual). En cada ejecución:
 
 1. **Restaura** `planvive.db` desde el asset del release rodante `db-latest`
    (los runners son efímeros; así el histórico persiste).
-2. **Scrapea** el snapshot del día (proxies desde el secret `PROXIES_TXT`).
+2. **Scrapea** el snapshot del día **sin proxies**: 16 jobs en paralelo
+   (matrix), cada uno en una VM de GitHub con su propia IP, bajan 1 de cada 16
+   páginas (`--shard K/16`) a ~1 req/s. Un job final junta los checkpoints y
+   exige que no falte ninguna página (`--rebuild-csv --verify`); si falta
+   alguna, no se publica nada (usa *Re-run failed jobs*).
 3. **Ingiere** los cambios en la BD (`ingest.py`).
 4. **Genera** el dashboard y lo publica en **GitHub Pages** (solo el HTML).
 5. **Archiva** el snapshot comprimido `planvive_<fecha>.csv.gz` como asset de un
@@ -269,8 +274,9 @@ Requisitos:
 - El workflow asume que **`src/planvive/` es la raíz del repo** de GitHub (usa
   `python3 planvive.py`). Si publicas el monorepo, mueve el fichero a la raíz y
   añade `working-directory: src/planvive`.
-- Secret **`PROXIES_TXT`** con el contenido de `proxies.txt` (Settings → Secrets
-  → Actions). El `GITHUB_TOKEN` estándar basta para releases y Pages.
+- No hace falta ningún secret: el `GITHUB_TOKEN` estándar basta para releases y
+  Pages. Con el repo **público** los minutos de Actions son gratis.
+- Prueba sin publicar: *Run workflow* con `limit_pages` (p.ej. `30`).
 - Activa **Pages** en modo *Deploy from a branch → `gh-pages`*.
 - Los snapshots CSV y `planvive.db` **no** se commitean (van a releases); ver
   `.gitignore`.

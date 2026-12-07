@@ -1,27 +1,42 @@
 name: Daily Scraper & Dashboard Deployment
 
-# NOTA: este workflow asume que la carpeta src/planvive/ es la RAÍZ del repo de
-# GitHub (los comandos usan `python3 planvive.py`, `output/…`, `planvive.db`).
-# Si publicas el monorepo completo, mueve este fichero a la raíz y añade
-# `defaults: { run: { working-directory: src/planvive } }` al job.
+# Sin proxies: el throttle del servidor es POR IP (~1 req/s), así que repartimos
+# las ~11.300 páginas entre SHARDS jobs en paralelo. Cada job corre en una VM
+# distinta de GitHub (= una IP distinta) y baja 1 de cada SHARDS páginas a ~1 req/s.
+# Un job final junta los checkpoints, verifica que no falte ninguna página y
+# publica (ingesta CDC, dashboard en Pages, releases). Repo público => minutos gratis.
+#
+# Si algún shard falla, no se publica nada: usa "Re-run failed jobs" en la UI.
 
 on:
   schedule:
     - cron: '0 3 * * *'   # Diario a las 03:00 UTC
   workflow_dispatch:       # Permite lanzarlo a mano desde la UI
+    inputs:
+      limit_pages:
+        description: 'PRUEBA: máx. páginas por lote (vacío = scrape completo). Con valor, NO se publica nada.'
+        required: false
+        default: ''
 
 concurrency:
   group: daily-pipeline
   cancel-in-progress: false
 
+env:
+  SHARDS: 16
+  LIMIT_PAGES: ${{ inputs.limit_pages }}
+
 jobs:
-  run-pipeline:
+  scrape:
+    name: scrape ${{ matrix.shard }}/16
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     permissions:
-      contents: write      # Releases (snapshots + BD) y push a gh-pages
-      pages: write
-      id-token: write
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
 
     steps:
       - name: Checkout repository
@@ -32,10 +47,58 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Inject proxy secret
-        run: printf '%s\n' "${{ secrets.PROXIES_TXT }}" > proxies.txt
+      - name: Show egress IP
+        run: curl -s --max-time 10 https://api.ipify.org || echo "(no se pudo obtener la IP)"
+
+      - name: Scrape shard ${{ matrix.shard }}
+        run: |
+          EXTRA=""
+          if [ -n "$LIMIT_PAGES" ]; then EXTRA="--limit-pages $LIMIT_PAGES"; fi
+          python3 planvive.py --shard ${{ matrix.shard }}/$SHARDS --no-csv \
+            --workers 2 --per-proxy-interval 1.0 $EXTRA
+
+      - name: Upload checkpoints
+        uses: actions/upload-artifact@v4
+        with:
+          name: ckpt-${{ matrix.shard }}
+          path: output/checkpoints/
+          retention-days: 2
+          if-no-files-found: error
+
+  publish:
+    needs: scrape
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write      # Releases (snapshots + BD) y push a gh-pages
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Download all shard checkpoints
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ckpt-*
+          path: output/checkpoints/
+          merge-multiple: true   # los nombres ya llevan .shardKKofNN, no chocan
+
+      - name: Verify completeness & build snapshot CSV
+        run: python3 planvive.py --rebuild-csv --verify
+
+      - name: Stop here if this is a test run
+        if: env.LIMIT_PAGES != ''
+        run: |
+          echo "Ejecución de PRUEBA (limit_pages=$LIMIT_PAGES): no se publica nada."
+          cat output/_run_stats.json
 
       - name: Restore state DB (SQLite) from db-latest release
+        if: env.LIMIT_PAGES == ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -48,37 +111,37 @@ jobs:
             echo "No hay BD previa; se hará carga génesis."
           fi
 
-      - name: Execute scraper
-        run: python3 planvive.py --proxy-file proxies.txt --rotating-gateway --workers 24 --per-proxy-interval 0.06
-
       - name: Ingest snapshot into DB (CDC diff)
+        if: env.LIMIT_PAGES == ''
         run: python3 ingest.py
 
       - name: Generate dashboard HTML
+        if: env.LIMIT_PAGES == ''
         run: python3 dashboard.py
 
       - name: Stage Pages site (solo el HTML)
+        if: env.LIMIT_PAGES == ''
         run: |
           mkdir -p site
           cp output/dashboard.html site/index.html
           touch site/.nojekyll
 
       - name: Compress snapshot for archiving
+        if: env.LIMIT_PAGES == ''
         id: compress
         run: |
-          TODAY=$(date +'%Y-%m-%d')
-          SNAPSHOT_PATH="output/snapshots/planvive_${TODAY}.csv"
-          GZ_PATH="output/snapshots/planvive_${TODAY}.csv.gz"
-          if [ -f "$SNAPSHOT_PATH" ]; then
-            gzip -kf "$SNAPSHOT_PATH"
-            echo "gz_path=$GZ_PATH" >> "$GITHUB_OUTPUT"
-            echo "today=$TODAY" >> "$GITHUB_OUTPUT"
-          else
-            echo "Error: snapshot no encontrado en $SNAPSHOT_PATH"
+          SNAPSHOT_PATH=$(ls output/snapshots/planvive_*.csv | head -n1)
+          if [ -z "$SNAPSHOT_PATH" ]; then
+            echo "Error: snapshot no encontrado en output/snapshots/"
             exit 1
           fi
+          TODAY=$(basename "$SNAPSHOT_PATH" .csv | sed 's/^planvive_//')
+          gzip -kf "$SNAPSHOT_PATH"
+          echo "gz_path=${SNAPSHOT_PATH}.gz" >> "$GITHUB_OUTPUT"
+          echo "today=$TODAY" >> "$GITHUB_OUTPUT"
 
       - name: Create historical release & upload snapshot asset
+        if: env.LIMIT_PAGES == ''
         uses: softprops/action-gh-release@v2
         with:
           tag_name: snapshot-${{ steps.compress.outputs.today }}
@@ -93,6 +156,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Persist state DB back to db-latest release
+        if: env.LIMIT_PAGES == ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -103,6 +167,7 @@ jobs:
           gh release upload db-latest planvive.db.gz --clobber
 
       - name: Deploy dashboard to GitHub Pages
+        if: env.LIMIT_PAGES == ''
         uses: peaceiris/actions-gh-pages@v3
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}

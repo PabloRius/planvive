@@ -209,8 +209,32 @@ def fetch_page(lote: str, page: int, rotator: EndpointRotator, counters: Counter
 
 # --- Checkpoints ---------------------------------------------------------------
 
-def checkpoint_path(ckpt_dir: Path, lote: str) -> Path:
-    return ckpt_dir / f"{lote.lower().replace(' ', '_')}.jsonl"
+def lote_stem(lote: str) -> str:
+    return lote.lower().replace(" ", "_")
+
+
+def shard_suffix(shard: tuple[int, int] | None) -> str:
+    return f".shard{shard[0]:02d}of{shard[1]:02d}" if shard else ""
+
+
+def checkpoint_path(ckpt_dir: Path, lote: str, shard: tuple[int, int] | None = None) -> Path:
+    return ckpt_dir / f"{lote_stem(lote)}{shard_suffix(shard)}.jsonl"
+
+
+def meta_path(ckpt_dir: Path, lote: str, shard: tuple[int, int] | None = None) -> Path:
+    return ckpt_dir / f"{lote_stem(lote)}{shard_suffix(shard)}.meta.json"
+
+
+def lote_checkpoint_files(ckpt_dir: Path, lote: str) -> list[Path]:
+    """Checkpoint sin shard + todos los de shards (tras juntar artefactos de CI)."""
+    stem = lote_stem(lote)
+    files = [ckpt_dir / f"{stem}.jsonl"] + sorted(ckpt_dir.glob(f"{stem}.shard*.jsonl"))
+    return [f for f in files if f.exists()]
+
+
+def owns_page(page: int, shard: tuple[int, int] | None) -> bool:
+    """Reparto intercalado: el shard k/N se queda las páginas p con (p-1) % N == k-1."""
+    return shard is None or (page - 1) % shard[1] == shard[0] - 1
 
 
 def load_done_pages(path: Path) -> set[int]:
@@ -236,8 +260,9 @@ def scrape_lote(
     counters: Counters,
     workers: int,
     limit_pages: int | None = None,
+    shard: tuple[int, int] | None = None,
 ) -> dict:
-    path = checkpoint_path(ckpt_dir, lote)
+    path = checkpoint_path(ckpt_dir, lote, shard)
     done = load_done_pages(path)
 
     first = fetch_page(lote, 1, rotator, counters)
@@ -246,8 +271,12 @@ def scrape_lote(
     if limit_pages:
         total_pages = min(total_pages, limit_pages)
 
+    meta_path(ckpt_dir, lote, shard).write_text(
+        json.dumps({"lote": lote, "count": count, "total_pages": total_pages}), encoding="utf-8")
+
+    shard_txt = f", shard {shard[0]}/{shard[1]}" if shard else ""
     log(f"[{lote}] count={count:,} -> {total_pages:,} páginas "
-        f"(ya completadas: {len(done):,}, workers={workers})")
+        f"(ya completadas: {len(done):,}, workers={workers}{shard_txt})")
 
     write_lock = threading.Lock()
     fh = path.open("a", encoding="utf-8")
@@ -258,11 +287,11 @@ def scrape_lote(
             fh.write(line + "\n")
             fh.flush()
 
-    if 1 not in done:
+    if 1 not in done and owns_page(1, shard):
         persist(1, first["results"])
         done.add(1)
 
-    pending = [p for p in range(2, total_pages + 1) if p not in done]
+    pending = [p for p in range(2, total_pages + 1) if p not in done and owns_page(p, shard)]
     saved_pages = len(done)
     failed_pages: list[int] = []
     fetched_now = 0
@@ -299,6 +328,18 @@ def scrape_lote(
                             n429 = counters.http_429
                         log(f"[{lote}] {saved_pages:,}/{total_pages:,} "
                             f"({rate:.1f} req/s útil, 429 acum={n429}, ETA {eta:.0f} min)")
+        # Segunda pasada (secuencial y con calma) para las páginas que fallaron.
+        if failed_pages:
+            log(f"[{lote}] reintentando {len(failed_pages)} página(s) fallida(s) tras 60 s…")
+            time.sleep(60)
+            still_failed = []
+            for page in sorted(set(failed_pages)):
+                _, ok = worker(page)
+                if ok:
+                    saved_pages += 1
+                else:
+                    still_failed.append(page)
+            failed_pages = still_failed
     finally:
         fh.close()
 
@@ -324,29 +365,65 @@ def rebuild_csv(lotes: list[str], ckpt_dir: Path, out_csv: Path, scraped_at: str
         writer = csv.DictWriter(csv_fh, fieldnames=CSV_FIELDS, extrasaction="ignore")
         writer.writeheader()
         for lote in lotes:
-            path = checkpoint_path(ckpt_dir, lote)
-            if not path.exists():
-                continue
-            with path.open("r", encoding="utf-8") as fh:
-                for line in fh:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        rec = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    for row in rec.get("rows", []):
-                        rid = row.get("id")
-                        if rid in seen:
+            for path in lote_checkpoint_files(ckpt_dir, lote):
+                with path.open("r", encoding="utf-8") as fh:
+                    for line in fh:
+                        line = line.strip()
+                        if not line:
                             continue
-                        seen.add(rid)
-                        row["scraped_at"] = scraped_at
-                        writer.writerow(row)
-                        rows_written += 1
-                        key = row.get("lote", lote)
-                        per_lote[key] = per_lote.get(key, 0) + 1
+                        try:
+                            rec = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        for row in rec.get("rows", []):
+                            rid = row.get("id")
+                            if rid in seen:
+                                continue
+                            seen.add(rid)
+                            row["scraped_at"] = scraped_at
+                            writer.writerow(row)
+                            rows_written += 1
+                            key = row.get("lote", lote)
+                            per_lote[key] = per_lote.get(key, 0) + 1
     return {"csv": str(out_csv), "rows": rows_written, "per_lote": per_lote}
+
+
+def verify_complete(lotes: list[str], ckpt_dir: Path) -> list[str]:
+    """Comprueba que están TODAS las páginas 1..total_pages de cada lote.
+
+    Con shards, cada uno anota el total_pages que vio; se exige el mínimo (la
+    lista puede crecer durante el scrape, y las páginas extra solo suman).
+    Devuelve una lista de problemas (vacía = completo).
+    """
+    problems: list[str] = []
+    for lote in lotes:
+        stem = lote_stem(lote)
+        metas = sorted(ckpt_dir.glob(f"{stem}.meta.json")) + sorted(ckpt_dir.glob(f"{stem}.shard*.meta.json"))
+        if not metas:
+            problems.append(f"{lote}: sin metadatos (¿no se scrapeó?)")
+            continue
+        totals = [json.loads(m.read_text(encoding="utf-8"))["total_pages"] for m in metas]
+        expected = min(totals)
+        pages: set[int] = set()
+        for path in lote_checkpoint_files(ckpt_dir, lote):
+            pages |= load_done_pages(path)
+        missing = sorted(set(range(1, expected + 1)) - pages)
+        if missing:
+            problems.append(f"{lote}: faltan {len(missing)} de {expected} páginas "
+                            f"(p.ej. {missing[:10]})")
+        else:
+            log(f"[{lote}] completo: {expected:,} páginas ({len(metas)} meta)")
+    return problems
+
+
+def parse_shard(value: str) -> tuple[int, int]:
+    try:
+        k, n = (int(x) for x in value.split("/"))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("formato esperado K/N, p.ej. 3/16") from exc
+    if not (1 <= k <= n):
+        raise argparse.ArgumentTypeError("se requiere 1 <= K <= N")
+    return k, n
 
 
 # --- Construcción del pool de proxies ------------------------------------------
@@ -380,6 +457,13 @@ def main() -> None:
                    help="Fecha del snapshot YYYY-MM-DD (por defecto: hoy).")
     p.add_argument("--limit-pages", type=int, default=None, help="Máx. páginas por lote (validación).")
     p.add_argument("--rebuild-csv", action="store_true", help="Solo reconstruir CSV desde checkpoints.")
+    p.add_argument("--shard", type=parse_shard, default=None,
+                   help="Bajar solo la parte K de N (p.ej. 3/16): reparte el scrape entre "
+                        "varias máquinas/IPs. Luego juntar checkpoints y usar --rebuild-csv.")
+    p.add_argument("--no-csv", action="store_true",
+                   help="No generar el CSV al final (útil en cada shard).")
+    p.add_argument("--verify", action="store_true",
+                   help="Antes de escribir el CSV, exigir que no falte ninguna página (sale con 1 si falta).")
     # Proxies / paralelismo
     p.add_argument("--proxy", action="append", help="URL de proxy (repetible).")
     p.add_argument("--proxy-file", type=Path, help="Fichero con una URL de proxy por línea.")
@@ -425,9 +509,20 @@ def main() -> None:
         else:
             workers = max(1, 2 * n_ep) if n_ep > 1 else 1
         for lote in args.lotes:
-            stats.append(scrape_lote(lote, ckpt_dir, rotator, counters, workers, args.limit_pages))
+            stats.append(scrape_lote(lote, ckpt_dir, rotator, counters, workers,
+                                     args.limit_pages, args.shard))
 
-    csv_stats = rebuild_csv(args.lotes, ckpt_dir, out_csv, scraped_at)
+    if args.verify:
+        problems = verify_complete(args.lotes, ckpt_dir)
+        if problems:
+            for msg in problems:
+                log(f"❌ {msg}")
+            sys.exit(1)
+
+    if args.no_csv:
+        csv_stats = {"csv": None, "rows": 0, "per_lote": {}}
+    else:
+        csv_stats = rebuild_csv(args.lotes, ckpt_dir, out_csv, scraped_at)
 
     summary = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -456,6 +551,9 @@ def main() -> None:
         if s["pages_failed"]:
             log(f"  ⚠️ {s['lote']} páginas fallidas ({len(s['pages_failed'])}): {s['pages_failed'][:20]}")
     log(f"Tiempo total: {summary['total_runtime_seconds']/60:.1f} min")
+    if any(s["pages_failed"] for s in stats):
+        log("❌ Quedaron páginas sin bajar: salgo con error para no publicar un snapshot incompleto.")
+        sys.exit(1)
 
 
 if __name__ == "__main__":
